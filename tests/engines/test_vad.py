@@ -177,3 +177,117 @@ def test_missing_model_file_is_engine_unavailable(tmp_models: object) -> None:
     with pytest.raises(EngineUnavailableError, match="download"):
         detect_speech(np.ones(16000, dtype=np.float32) * 0.1, 16000)
     vad.release_model()
+
+
+class _RecordingSileroSession:
+    """Sesion falsa determinista que registra las entradas exactas pasadas por SileroVad."""
+
+    def __init__(self) -> None:
+        self.inputs: list[NDArray[np.float32]] = []
+
+    def run(
+        self, _outputs: object, feeds: dict[str, NDArray[np.float32]]
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        inp = feeds["input"]
+        assert inp.dtype == np.float32
+        assert inp.flags.c_contiguous
+        assert inp.shape == (1, vad.CONTEXT + vad.FRAME)
+        self.inputs.append(inp.copy())
+        state = feeds["state"] * np.float32(0.9) + np.float32(float(np.mean(inp)))
+        prob = np.array([[np.float32(np.tanh(float(state[0, 0, 0])))]], dtype=np.float32)
+        return prob, state.astype(np.float32)
+
+
+def _reference_probs_from(
+    sess: _RecordingSileroSession, audio_16k: AudioArray, carry: vad.VadCarry | None
+) -> tuple[NDArray[np.float32], vad.VadCarry]:
+    """Implementacion de referencia con relleno completo para comprobar equivalencia bit a bit."""
+    x = np.ascontiguousarray(audio_16k, dtype=np.float32)
+    state = np.zeros((2, 1, 128), dtype=np.float32) if carry is None else carry.state.copy()
+    context = np.zeros(vad.CONTEXT, dtype=np.float32) if carry is None else carry.context.copy()
+    n_frames = -(-len(x) // vad.FRAME)
+    if n_frames == 0:
+        return np.zeros(0, dtype=np.float32), vad.VadCarry(state, context)
+    padded = np.zeros(n_frames * vad.FRAME, dtype=np.float32)
+    padded[: len(x)] = x
+    out = np.empty(n_frames, dtype=np.float32)
+    buf = np.empty((1, vad.CONTEXT + vad.FRAME), dtype=np.float32)
+    sr = np.array(vad.MODEL_SR, dtype=np.int64)
+    for i in range(n_frames):
+        chunk = padded[i * vad.FRAME : (i + 1) * vad.FRAME]
+        buf[0, : vad.CONTEXT] = context
+        buf[0, vad.CONTEXT :] = chunk
+        prob, state = sess.run(None, {"input": buf, "state": state, "sr": sr})
+        out[i] = float(prob[0, 0])
+        context = chunk[-vad.CONTEXT :].copy()
+    return out, vad.VadCarry(np.asarray(state, dtype=np.float32), context)
+
+
+@pytest.mark.parametrize(
+    "length",
+    [0, 1, 63, 64, 65, 447, 448, 449, 511, 512, 513, 1023, 1024, 1025, 512 * 5 + 17],
+)
+@pytest.mark.parametrize("with_carry", [False, True])
+def test_silero_probs_from_bit_exact_across_lengths(length: int, with_carry: bool) -> None:
+    rng = np.random.default_rng(1000 + length + (500 if with_carry else 0))
+    x = rng.standard_normal(length).astype(np.float32)
+    carry = (
+        vad.VadCarry(
+            state=rng.standard_normal((2, 1, 128)).astype(np.float32),
+            context=rng.standard_normal(vad.CONTEXT).astype(np.float32),
+        )
+        if with_carry
+        else None
+    )
+
+    ref_sess = _RecordingSileroSession()
+    ref_probs, ref_carry = _reference_probs_from(ref_sess, x, carry)
+
+    opt_sess = _RecordingSileroSession()
+    mdl = vad.SileroVad.__new__(vad.SileroVad)
+    mdl._sess = opt_sess
+    mdl._sr = np.array(vad.MODEL_SR, dtype=np.int64)
+    opt_probs, opt_carry = mdl.probs_from(x, carry)
+
+    np.testing.assert_array_equal(opt_probs, ref_probs)
+    np.testing.assert_array_equal(opt_carry.state, ref_carry.state)
+    np.testing.assert_array_equal(opt_carry.context, ref_carry.context)
+    assert len(opt_sess.inputs) == len(ref_sess.inputs)
+    for got, exp in zip(opt_sess.inputs, ref_sess.inputs, strict=True):
+        np.testing.assert_array_equal(got, exp)
+    if carry is not None:
+        assert opt_carry.state is not carry.state
+        assert opt_carry.context is not carry.context
+
+
+def test_silero_probs_from_non_contiguous_and_chained_carry() -> None:
+    rng = np.random.default_rng(42)
+    base = rng.standard_normal(512 * 6 + 300).astype(np.float32)
+
+    for view in (base[::2], base[::-1], base[::3].astype(np.float64)):
+        ref_sess = _RecordingSileroSession()
+        ref_probs, ref_carry = _reference_probs_from(ref_sess, view, None)
+
+        opt_sess = _RecordingSileroSession()
+        mdl = vad.SileroVad.__new__(vad.SileroVad)
+        mdl._sess = opt_sess
+        mdl._sr = np.array(vad.MODEL_SR, dtype=np.int64)
+        opt_probs, opt_carry = mdl.probs_from(view, None)
+
+        np.testing.assert_array_equal(opt_probs, ref_probs)
+        np.testing.assert_array_equal(opt_carry.state, ref_carry.state)
+        np.testing.assert_array_equal(opt_carry.context, ref_carry.context)
+
+    # Encadenar carry en multiplos de 512 + resto final da resultado identico a una sola pasada
+    mdl = vad.SileroVad.__new__(vad.SileroVad)
+    mdl._sess = _RecordingSileroSession()
+    mdl._sr = np.array(vad.MODEL_SR, dtype=np.int64)
+    whole, whole_carry = mdl.probs_from(base, None)
+
+    mdl._sess = _RecordingSileroSession()
+    p1, c1 = mdl.probs_from(base[: 512 * 2], None)
+    p2, c2 = mdl.probs_from(base[512 * 2 : 512 * 5], c1)
+    p3, c3 = mdl.probs_from(base[512 * 5 :], c2)
+    np.testing.assert_array_equal(np.concatenate([p1, p2, p3]), whole)
+    np.testing.assert_array_equal(c3.state, whole_carry.state)
+    np.testing.assert_array_equal(c3.context, whole_carry.context)
