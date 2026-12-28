@@ -95,24 +95,40 @@ class SileroVad:
         Trocear el audio en multiplos de 512 muestras y encadenar ``carry`` da exactamente las
         mismas probabilidades que procesarlo de una vez (lo usa el procesado en vivo).
         """
-        x = np.ascontiguousarray(audio_16k, dtype=np.float32)
+        x = np.asarray(audio_16k, dtype=np.float32)
         state = np.zeros((2, 1, 128), dtype=np.float32) if carry is None else carry.state.copy()
-        context = np.zeros(CONTEXT, dtype=np.float32) if carry is None else carry.context.copy()
-        n_frames = -(-len(x) // FRAME)
+        n_full, rem = divmod(len(x), FRAME)
+        n_frames = n_full + (1 if rem else 0)
         if n_frames == 0:
+            context = np.zeros(CONTEXT, dtype=np.float32) if carry is None else carry.context.copy()
             return np.zeros(0, dtype=np.float32), VadCarry(state, context)
-        padded = np.zeros(n_frames * FRAME, dtype=np.float32)
-        padded[: len(x)] = x
         out = np.empty(n_frames, dtype=np.float32)
         buf = np.empty((1, CONTEXT + FRAME), dtype=np.float32)
-        for i in range(n_frames):
-            chunk = padded[i * FRAME : (i + 1) * FRAME]
-            buf[0, :CONTEXT] = context
-            buf[0, CONTEXT:] = chunk
+        row = buf[0]
+        ctx_dst = row[:CONTEXT]
+        ctx_src = row[FRAME:]
+        frame_dst = row[CONTEXT:]
+        if carry is None:
+            ctx_dst[:] = 0.0
+        else:
+            ctx_dst[:] = carry.context
+        start = 0
+        for i in range(n_full):
+            if i:
+                ctx_dst[:] = ctx_src
+            end = start + FRAME
+            frame_dst[:] = x[start:end]
             prob, state = self._sess.run(None, {"input": buf, "state": state, "sr": self._sr})
             out[i] = float(prob[0, 0])
-            context = chunk[-CONTEXT:].copy()
-        return out, VadCarry(np.asarray(state, dtype=np.float32), context)
+            start = end
+        if rem:
+            if n_full:
+                ctx_dst[:] = ctx_src
+            frame_dst[:rem] = x[start:]
+            frame_dst[rem:] = 0.0
+            prob, state = self._sess.run(None, {"input": buf, "state": state, "sr": self._sr})
+            out[n_full] = float(prob[0, 0])
+        return out, VadCarry(np.asarray(state, dtype=np.float32), ctx_src.copy())
 
     def close(self) -> None:
         self._sess = None
