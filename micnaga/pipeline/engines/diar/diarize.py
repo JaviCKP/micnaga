@@ -32,7 +32,7 @@ import shutil
 import tempfile
 import threading
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,7 @@ EMBED_MIN_S = 0.8
 WESPEAKER_FILE = "voxceleb_resnet34_LM.onnx"
 
 _patch_lock = threading.Lock()
+_ort_patch_lock = threading.Lock()
 
 
 def _label_map(labels_in_order: list[str]) -> dict[str, str]:
@@ -144,15 +145,53 @@ def merge_similar_speakers(
     return turns_from_segments([(tn.start, tn.end, group[tn.speaker]) for tn in turns])
 
 
+def _create_wespeaker(speaker_cls: Any, onnx_path: Path, threads: int) -> Any:
+    """Instancia ``wespeakerruntime.Speaker`` con ``ort_options.session_options`` (sin spinning)."""
+    import onnxruntime as ort
+
+    from micnaga.pipeline.engines.ort_options import session_options
+
+    so = session_options(threads)
+    orig_so = ort.SessionOptions
+    with _ort_patch_lock:
+        ort.SessionOptions = lambda: so
+        try:
+            return speaker_cls(onnx_path=str(onnx_path), intra_op_num_threads=threads)
+        finally:
+            ort.SessionOptions = orig_so
+
+
+def _configure_torch_threads(threads: int) -> None:
+    """Acota los hilos CPU de PyTorch para evitar sobre-suscripcion en segundo plano."""
+    try:
+        import torch
+    except ImportError:
+        return
+    n = max(1, threads)
+    if hasattr(torch, "set_num_threads"):
+        torch.set_num_threads(n)
+    if hasattr(torch, "set_num_interop_threads"):
+        get_interop = getattr(torch, "get_num_interop_threads", None)
+        if get_interop is None or get_interop() != 1:
+            with contextlib.suppress(RuntimeError):
+                torch.set_num_interop_threads(1)
+
+
 @contextlib.contextmanager
-def _local_wespeaker(onnx_path: Path, threads: int) -> Iterator[None]:
+def _local_wespeaker(
+    onnx_path: Path,
+    threads: int,
+    get_speaker: Callable[[Any], Any] | None = None,
+) -> Iterator[None]:
     """Hace que ``wespeakerruntime.Speaker`` cargue el ONNX local (nunca descarga nada)."""
     import wespeakerruntime
 
     original = wespeakerruntime.Speaker
 
     def factory(*_args: Any, **_kwargs: Any) -> Any:
-        return original(onnx_path=str(onnx_path), intra_op_num_threads=threads)
+        if get_speaker is not None:
+            return get_speaker(original)
+        return _create_wespeaker(original, onnx_path, threads)
 
     with _patch_lock:
         wespeakerruntime.Speaker = factory
@@ -179,6 +218,8 @@ class DiarizeDiarizer:
         self._work_dir = work_dir
         self._merge_threshold = merge_threshold
         self._closed = False
+        self._speaker: Any = None
+        self._speaker_lock = threading.Lock()
         try:
             version = metadata.version("diarize")
         except metadata.PackageNotFoundError:  # pragma: no cover
@@ -198,10 +239,14 @@ class DiarizeDiarizer:
         try:
             wav = tmp / "remote.wav"
             sf.write(str(wav), x, MODEL_SR, subtype="PCM_16")
-            with warnings.catch_warnings(), _local_wespeaker(self._onnx, self._threads):
+            with (
+                warnings.catch_warnings(),
+                _local_wespeaker(self._onnx, self._threads, self._get_speaker),
+            ):
                 warnings.simplefilter("ignore")
                 import diarize as diarize_lib
 
+                _configure_torch_threads(self._threads)
                 if n_speakers is not None:
                     result = diarize_lib.diarize(str(wav), num_speakers=n_speakers)
                 else:
@@ -238,15 +283,15 @@ class DiarizeDiarizer:
             if b > a:
                 by_speaker.setdefault(t.speaker, []).append((a, b))
         out: dict[str, NDArray[np.float32]] = {}
+        if not by_speaker:
+            return out
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             import torch
             import torchaudio.compliance.kaldi as kaldi
-            import wespeakerruntime
 
-            model = wespeakerruntime.Speaker(
-                onnx_path=str(self._onnx), intra_op_num_threads=self._threads
-            )
+            _configure_torch_threads(self._threads)
+            model = self._get_speaker()
             for spk, spans in by_speaker.items():
                 clip = np.concatenate([x[a:b] for a, b in spans])
                 if len(clip) < EMBED_MIN_S * MODEL_SR:
@@ -261,7 +306,7 @@ class DiarizeDiarizer:
                     piece = clip[s : s + win]
                     if len(piece) < EMBED_MIN_S * MODEL_SR:
                         continue
-                    wave = torch.from_numpy(piece.copy()).unsqueeze(0) * (1 << 15)
+                    wave = torch.from_numpy(piece).unsqueeze(0) * (1 << 15)
                     feats = kaldi.fbank(
                         wave,
                         num_mel_bins=80,
@@ -287,8 +332,21 @@ class DiarizeDiarizer:
 
     # ------------------------------------------------------------------ vida
 
+    def _get_speaker(self, speaker_cls: Any | None = None) -> Any:
+        with self._speaker_lock:
+            self._check_open()
+            if self._speaker is None:
+                if speaker_cls is None:
+                    import wespeakerruntime
+
+                    speaker_cls = wespeakerruntime.Speaker
+                self._speaker = _create_wespeaker(speaker_cls, self._onnx, self._threads)
+            return self._speaker
+
     def close(self) -> None:
-        self._closed = True
+        with self._speaker_lock:
+            self._closed = True
+            self._speaker = None
         gc.collect()
 
     def _check_open(self) -> None:
