@@ -388,3 +388,180 @@ def test_diarize_auto_mode_merges_over_segmented_speakers(
     assert {t.speaker for t in auto} == {"S1"}  # las dos etiquetas del falso se funden
     known = d.diarize(noise(3.0, amp=0.1), SR, 2)
     assert {t.speaker for t in known} == {"S1", "S2"}  # con n_speakers no se funde
+
+
+def _install_fake_torch_and_kaldi(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    interop_raises: bool = False,
+) -> dict[str, Any]:
+    """Registra modulos falsos ligeros de torch y torchaudio.compliance.kaldi."""
+    state: dict[str, Any] = {
+        "intra_calls": [],
+        "interop_calls": [],
+        "interop_current": 12,
+    }
+
+    class FakeTensor:
+        def __init__(self, arr: Any) -> None:
+            self.arr = np.asarray(arr, dtype=np.float32)
+
+        def unsqueeze(self, axis: int) -> FakeTensor:
+            return FakeTensor(np.expand_dims(self.arr, axis))
+
+        def __mul__(self, other: float) -> FakeTensor:
+            return FakeTensor(self.arr * other)
+
+        def numpy(self) -> Any:
+            return self.arr
+
+    torch_mod = types.ModuleType("torch")
+    torch_mod.from_numpy = lambda a: FakeTensor(a)  # type: ignore[attr-defined]
+
+    def set_num_threads(n: int) -> None:
+        state["intra_calls"].append(n)
+
+    def set_num_interop_threads(n: int) -> None:
+        state["interop_calls"].append(n)
+        if interop_raises:
+            raise RuntimeError("cannot set interop threads after parallel work has started")
+        state["interop_current"] = n
+
+    torch_mod.set_num_threads = set_num_threads  # type: ignore[attr-defined]
+    torch_mod.set_num_interop_threads = set_num_interop_threads  # type: ignore[attr-defined]
+    torch_mod.get_num_interop_threads = lambda: state["interop_current"]  # type: ignore[attr-defined]
+
+    ta_mod = types.ModuleType("torchaudio")
+    ta_comp = types.ModuleType("torchaudio.compliance")
+    ta_kaldi = types.ModuleType("torchaudio.compliance.kaldi")
+
+    def fake_fbank(wave: FakeTensor, **_kwargs: Any) -> FakeTensor:
+        arr = wave.arr.reshape(-1)
+        # Caracteristicas deterministas basadas en el contenido de la ventana
+        v0 = float(np.mean(arr))
+        v1 = float(np.std(arr))
+        mat = np.tile(np.linspace(v0, v1 + 1.0, 80, dtype=np.float32), (10, 1))
+        return FakeTensor(mat)
+
+    ta_kaldi.fbank = fake_fbank  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setitem(sys.modules, "torchaudio", ta_mod)
+    monkeypatch.setitem(sys.modules, "torchaudio.compliance", ta_comp)
+    monkeypatch.setitem(sys.modules, "torchaudio.compliance.kaldi", ta_kaldi)
+    return state
+
+
+def test_diarize_applies_non_spinning_ort_options_and_reuses_speaker_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import onnxruntime as ort
+
+    orig_so = ort.SessionOptions
+    torch_state = _install_fake_torch_and_kaldi(monkeypatch)
+    created_options: list[Any] = []
+
+    class OrtAwareSpeaker:
+        def __init__(
+            self,
+            onnx_path: str | None = None,
+            lang: str = "chs",
+            inter_op_num_threads: int = 1,
+            intra_op_num_threads: int = 1,
+        ) -> None:
+            # Igual que wespeakerruntime.Speaker.__init__
+            so = ort.SessionOptions()
+            so.inter_op_num_threads = inter_op_num_threads
+            so.intra_op_num_threads = intra_op_num_threads
+            created_options.append((onnx_path, so))
+
+        def extract_embedding_feat(self, feats: Any, cmn: bool = True) -> Any:
+            vec = np.array(
+                [float(np.mean(feats)), float(np.std(feats)) + 1.0, 0.5, -0.25],
+                dtype=np.float32,
+            )
+            return vec[None, :]
+
+    wes = types.ModuleType("wespeakerruntime")
+    wes.Speaker = OrtAwareSpeaker  # type: ignore[attr-defined]
+    lib = FakeDiarizeLib()
+    monkeypatch.setitem(sys.modules, "wespeakerruntime", wes)
+    monkeypatch.setitem(sys.modules, "diarize", lib)
+
+    d = DiarizeDiarizer(tmp_path / "w.onnx", threads=3, work_dir=tmp_path, merge_threshold=None)
+    audio = noise(4.0, amp=0.1)
+    turns = d.diarize(audio, SR, n_speakers=2)
+    emb1 = d.embed(audio, SR, turns)
+    emb2 = d.embed(audio, SR, turns)
+    d.diarize(audio, SR, n_speakers=2)
+
+    # Una sola sesion WeSpeaker creada y reutilizada entre diarize() y embed()
+    assert len(created_options) == 1
+    onnx_seen, so = created_options[0]
+    assert onnx_seen == str(tmp_path / "w.onnx")
+    assert so.intra_op_num_threads == 3
+    assert so.inter_op_num_threads == 1
+    assert so.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+    assert so.get_session_config_entry("session.inter_op.allow_spinning") == "0"
+    assert ort.SessionOptions is orig_so
+
+    # Hilos de PyTorch acotados y embeddings identicos entre llamadas
+    assert torch_state["intra_calls"] == [3, 3, 3, 3]
+    assert torch_state["interop_calls"] == [1]
+    assert set(emb1) == set(emb2) == {"S1", "S2"}
+    for spk in emb1:
+        np.testing.assert_array_equal(emb1[spk], emb2[spk])
+        assert float(np.linalg.norm(emb1[spk])) == pytest.approx(1.0, abs=1e-5)
+
+    # close() libera la sesion cacheada
+    d.close()
+    assert d._speaker is None
+    with pytest.raises(RuntimeError):
+        d.embed(audio, SR, turns)
+
+
+def test_diarize_handles_torch_interop_runtime_error_and_empty_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import onnxruntime as ort
+
+    orig_so = ort.SessionOptions
+    torch_state = _install_fake_torch_and_kaldi(monkeypatch, interop_raises=True)
+    lib, wes = FakeDiarizeLib(), FakeWespeaker()
+    monkeypatch.setitem(sys.modules, "diarize", lib)
+    monkeypatch.setitem(sys.modules, "wespeakerruntime", wes)
+
+    d = DiarizeDiarizer(tmp_path / "w.onnx", threads=2, work_dir=tmp_path, merge_threshold=None)
+    # Sin turnos no carga el modelo ni crea sesion
+    assert d.embed(noise(2.0, amp=0.1), SR, []) == {}
+    assert wes.created == []
+
+    # RuntimeError en set_num_interop_threads no rompe diarize()
+    turns = d.diarize(noise(3.0, amp=0.1), SR, n_speakers=2)
+    assert len(turns) == 2
+    assert torch_state["intra_calls"] == [2]
+    assert torch_state["interop_calls"] == [1]
+    assert ort.SessionOptions is orig_so
+    d.close()
+
+
+def test_diarize_restores_ort_session_options_when_speaker_init_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import onnxruntime as ort
+
+    orig_so = ort.SessionOptions
+    _install_fake_torch_and_kaldi(monkeypatch)
+    wes = types.ModuleType("wespeakerruntime")
+
+    class BrokenSpeaker:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            raise OSError("corrupt onnx")
+
+    wes.Speaker = BrokenSpeaker  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "wespeakerruntime", wes)
+
+    d = DiarizeDiarizer(tmp_path / "w.onnx", threads=2, work_dir=tmp_path)
+    with pytest.raises(OSError, match="corrupt onnx"):
+        d.embed(noise(3.0, amp=0.1), SR, [Turn("S1", 0.0, 2.5)])
+    assert ort.SessionOptions is orig_so
+    assert d._speaker is None
